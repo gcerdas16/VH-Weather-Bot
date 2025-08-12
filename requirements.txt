@@ -1,0 +1,8 @@
+# requirements.txt
+python-telegram-bot[job-queue]
+python-dotenv
+selenium
+imageio[ffmpeg]
+requests
+beautifulsoup4
+lxml
