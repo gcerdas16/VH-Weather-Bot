@@ -1,391 +1,615 @@
-# main.py - SCRIPT UNIFICADO Y SECUENCIAL (VERSIÓN FINAL COMPLETA)
+"""
+VHelicopters - Sistema de Monitoreo Meteorológico
+Versión 2.0 - Refactorizada y Optimizada
+
+Sistema automatizado para recolección y distribución de:
+- Imágenes satelitales de Costa Rica
+- Cámaras en vivo de volcanes
+- Reportes METAR de aeropuertos
+- Vista del aeropuerto de Cóbano
+"""
 
 import os
+import sys
 import time
 import base64
-import imageio
-import telegram
 import asyncio
 import requests
+import imageio
+from pathlib import Path
+from datetime import datetime, timedelta
+from typing import Dict, Optional
+
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin
-from dotenv import load_dotenv
 
-# Selenium imports
-from selenium import webdriver
-from selenium.webdriver.chrome.service import Service as ChromeService
 from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import TimeoutException
+from selenium.common.exceptions import TimeoutException, WebDriverException
 
-# --- 1. CONFIGURACIÓN GLOBAL ---
-load_dotenv()
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+# Importar utilidades
+from utils import (
+    Config,
+    system_logger,
+    get_task_logger,
+    send_photo_sync,
+    send_message_sync,
+    send_video_async,
+    send_error_alert,
+    send_health_check,
+    send_daily_summary,
+    selenium_helper,
+    SATELLITE_MAPS,
+    CAMERAS,
+    AIRPORTS,
+)
 
-# ==============================================================================
-# SECCIÓN DE AYUDANTES (HELPERS)
-# ==============================================================================
-
-
-def setup_selenium_driver():
-    """Configura el driver de Selenium para las tareas que lo necesiten."""
-    options = webdriver.ChromeOptions()
-    options.add_argument("--headless")
-    options.add_argument("--no-sandbox")
-    options.add_argument("--disable-dev-shm-usage")
-    options.add_argument("--disable-gpu")
-    options.add_argument("window-size=1280x1024")
-
-    service = ChromeService()
-    driver = webdriver.Chrome(service=service, options=options)
-    print("WebDriver de Selenium configurado exitosamente.")
-    return driver
-
-
-def enviar_foto_telegram_requests(imagen_bytes, caption=""):
-    """Envía una imagen (usando la librería requests) a Telegram."""
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Error: Variables de entorno de Telegram no configuradas.")
-        return
-
-    print(f"Enviando foto '{caption}' a Telegram...")
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto"
-    files = {"photo": ("image.jpg", imagen_bytes, "image/jpeg")}
-    data = {"chat_id": TELEGRAM_CHAT_ID, "caption": caption}
-    try:
-        response = requests.post(url, files=files, data=data, timeout=30)
-        response.raise_for_status()
-        if response.json().get("ok"):
-            print(f"¡Foto '{caption}' enviada con éxito!")
-        else:
-            print(f"Error en respuesta de Telegram para '{caption}': {response.text}")
-    except requests.exceptions.RequestException as e:
-        print(f"Error de red al enviar foto a Telegram: {e}")
-
-
-async def send_video_telegram_async(video_path, caption):
-    """Envía un video (usando la librería python-telegram-bot) a Telegram."""
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Error: Variables de entorno de Telegram no configuradas.")
-        return
-    try:
-        print(f"Preparando para enviar '{caption}' por Telegram...")
-        bot = telegram.Bot(token=TELEGRAM_BOT_TOKEN)
-        async with bot:
-            with open(video_path, "rb") as video_file:
-                await bot.send_video(
-                    chat_id=TELEGRAM_CHAT_ID,
-                    video=video_file,
-                    caption=caption,
-                    connect_timeout=30,
-                    read_timeout=30,
-                )
-        print("Video enviado a Telegram exitosamente.")
-    except Exception as e:
-        print(f"Error al enviar el video por Telegram: {e}")
+# Loggers específicos por tarea
+logger_sat = get_task_logger("satellite")
+logger_cobano = get_task_logger("cobano")
+logger_cameras = get_task_logger("cameras")
 
 
 # ==============================================================================
-# TAREA 1: IMÁGENES SATELITALES (Usa Selenium)
+# ESTADÍSTICAS GLOBALES
 # ==============================================================================
-def tarea_imagen_satelital():
-    print("\n--- INICIANDO TAREA 1: Imágenes Satelitales ---")
 
-    INITIAL_URL = "https://rammb.cira.colostate.edu/ramsdis/online/rmtc.asp#Central_and_South_America"
-    MAPS_TO_PROCESS = [
-        {
-            "link_text": "Costa Rica 1 km Visible",
-            "output_filename": "cr_vis1",
-            "caption": "Video: Costa Rica 1 km Visible",
-        },
-        {
-            "link_text": "Costa Rica 2 km Visible",
-            "output_filename": "cr_vis2",
-            "caption": "Video: Costa Rica 2 km Visible",
-        },
-        {
-            "link_text": "Costa Rica 2 km Short Wave - IR2",
-            "output_filename": "cr_ir2",
-            "caption": "Video: Costa Rica 2 km Short Wave - IR2",
-        },
-        {
-            "link_text": "Costa Rica 2 km Thermal Infrared - IR4",
-            "output_filename": "cr_ir4",
-            "caption": "Video: Costa Rica 2 km Thermal Infrared - IR4",
-        },
-    ]
+class Statistics:
+    """Contenedor de estadísticas de ejecución."""
+    
+    def __init__(self):
+        self.reset_daily()
+    
+    def reset_daily(self):
+        """Reinicia las estadísticas diarias."""
+        self.satellite_videos = 0
+        self.cameras = 0
+        self.metar = 0
+        self.cobano = 0
+        self.errors = 0
+        self.successful_runs = 0
+        self.last_reset = datetime.now()
+    
+    def to_dict(self) -> dict:
+        """Convierte las estadísticas a diccionario."""
+        return {
+            'satellite_videos': self.satellite_videos,
+            'cameras': self.cameras,
+            'metar': self.metar,
+            'cobano': self.cobano,
+            'errors': self.errors,
+            'successful_runs': self.successful_runs,
+        }
 
-    for map_data in MAPS_TO_PROCESS:
-        driver = None
-        gif_path = f"{map_data['output_filename']}.gif"
-        video_path = f"{map_data['output_filename']}.mp4"
-        error_path = f"error_{map_data['output_filename']}.png"
 
-        try:
-            print(f"\nProcesando mapa: {map_data['caption']}")
-            driver = setup_selenium_driver()
-
-            driver.get(INITIAL_URL)
-            map_link_xpath = (
-                f"//h3[text()='{map_data['link_text']}']/following-sibling::a[1]"
-            )
-            map_link_element = WebDriverWait(driver, 20).until(
-                EC.presence_of_element_located((By.XPATH, map_link_xpath))
-            )
-            driver.execute_script("arguments[0].click();", map_link_element)
-
-            WebDriverWait(driver, 30).until(
-                EC.element_to_be_clickable((By.ID, "downloadLoop"))
-            ).click()
-
-            img_locator = (
-                By.XPATH,
-                "//div[@id='animatedGifWrapper']/img[starts-with(@src, 'data:image/gif;base64,')]",
-            )
-            gif_element = WebDriverWait(driver, 90).until(
-                EC.presence_of_element_located(img_locator)
-            )
-
-            base64_src = gif_element.get_attribute("src")
-            base64_data = base64_src.split(",", 1)[1]
-
-            with open(gif_path, "wb") as f:
-                f.write(base64.b64decode(base64_data))
-            print("GIF guardado.")
-
-            with imageio.get_reader(gif_path) as reader:
-                with imageio.get_writer(
-                    video_path, format="FFMPEG", mode="I", fps=10, codec="libx264"
-                ) as writer:
-                    for frame in reader:
-                        writer.append_data(frame)
-            print("Conversión a MP4 completada.")
-
-            asyncio.run(send_video_telegram_async(video_path, map_data["caption"]))
-
-        except Exception as e:
-            print(
-                f"--- ERROR en mapa '{map_data['caption']}': {e.__class__.__name__} ---"
-            )
-            if driver:
-                driver.save_screenshot(error_path)
-        finally:
-            if driver:
-                driver.quit()
-            for file in [gif_path, video_path, error_path]:
-                if os.path.exists(file):
-                    os.remove(file)
-            print(f"--- Fin del sub-proceso para: {map_data['caption']} ---")
-
-    print("--- TAREA 1: Imágenes Satelitales FINALIZADA ---")
+stats = Statistics()
 
 
 # ==============================================================================
-# TAREA 2: IMAGEN CÓBANO (Usa Selenium)
+# GESTIÓN DE ARCHIVOS TEMPORALES
 # ==============================================================================
-def tarea_imagen_cobano():
-    print("\n--- INICIANDO TAREA 2: Imagen Cóbano ---")
+
+def cleanup_temp_files(pattern: str = "*"):
+    """
+    Limpia archivos temporales para evitar llenado de disco.
+    
+    Args:
+        pattern: Patrón de archivos a eliminar (default: todos)
+    """
+    temp_extensions = ['.gif', '.mp4', '.png', '.tmp']
+    current_dir = Path(".")
+    
+    files_deleted = 0
+    for ext in temp_extensions:
+        for file in current_dir.glob(f"{pattern}{ext}"):
+            try:
+                file.unlink()
+                files_deleted += 1
+                system_logger.debug(f"Archivo temporal eliminado: {file}")
+            except Exception as e:
+                system_logger.warning(f"No se pudo eliminar {file}: {e}")
+    
+    if files_deleted > 0:
+        system_logger.info(f"🧹 {files_deleted} archivos temporales limpiados")
+
+
+# ==============================================================================
+# TAREA 1: IMÁGENES SATELITALES
+# ==============================================================================
+
+def task_satellite_images() -> bool:
+    """
+    Descarga y procesa imágenes satelitales de Costa Rica.
+    
+    Returns:
+        True si la tarea se completó exitosamente
+    """
+    logger_sat.info("=" * 60)
+    logger_sat.info("INICIANDO: Imágenes Satelitales")
+    logger_sat.info("=" * 60)
+    
     driver = None
+    success = True
+    
     try:
-        driver = setup_selenium_driver()
-        url = "https://www.cobanoairport.com/camara-2/"
-        print(f"Accediendo a la URL: {url}")
-        driver.get(url)
-
-        wait = WebDriverWait(driver, 15)
-        print("Cambiando al iframe de la cámara...")
-        iframe_selector = (By.XPATH, "//iframe[contains(@src, 'skylinewebcams')]")
-        wait.until(EC.frame_to_be_available_and_switch_to_it(iframe_selector))
-
-        print("Haciendo clic en 'Play'...")
-        play_button_selector = (By.CSS_SELECTOR, "div.player-poster.clickable")
-        play_button = wait.until(EC.element_to_be_clickable(play_button_selector))
-        play_button.click()
-
-        print("Esperando a que el video cargue (15 seg)...")
-        time.sleep(15)
-
-        print("Tomando screenshot...")
-        video_element_selector = (By.CSS_SELECTOR, "video[data-html5-video]")
-        video_element = wait.until(
-            EC.visibility_of_element_located(video_element_selector)
-        )
-        screenshot_bytes = video_element.screenshot_as_png
-
-        enviar_foto_telegram_requests(
-            screenshot_bytes, caption="Cámara del Aeropuerto de Cóbano"
-        )
-
+        driver = selenium_helper.get_driver()
+        
+        for map_data in SATELLITE_MAPS:
+            gif_path = f"{map_data['output_filename']}.gif"
+            video_path = f"{map_data['output_filename']}.mp4"
+            error_path = f"error_{map_data['output_filename']}.png"
+            
+            try:
+                logger_sat.info(f"📡 Procesando: {map_data['caption']}")
+                
+                # Navegar a la página
+                driver.get(Config.SATELLITE_URL)
+                
+                # Buscar y hacer clic en el mapa específico
+                map_link_xpath = (
+                    f"//h3[text()='{map_data['link_text']}']/following-sibling::a[1]"
+                )
+                map_element = selenium_helper.wait_for_element(
+                    driver, By.XPATH, map_link_xpath, timeout=20
+                )
+                selenium_helper.safe_click(driver, map_element)
+                
+                # Esperar y hacer clic en "Download Loop"
+                download_button = selenium_helper.wait_for_element(
+                    driver, By.ID, "downloadLoop", timeout=30, condition="clickable"
+                )
+                download_button.click()
+                
+                # Esperar a que se cargue el GIF
+                logger_sat.info("Esperando GIF...")
+                gif_element = selenium_helper.wait_for_element(
+                    driver,
+                    By.XPATH,
+                    "//div[@id='animatedGifWrapper']/img[starts-with(@src, 'data:image/gif;base64,')]",
+                    timeout=Config.SELENIUM_TIMEOUT
+                )
+                
+                # Extraer y decodificar el GIF
+                base64_src = gif_element.get_attribute("src")
+                base64_data = base64_src.split(",", 1)[1]
+                
+                with open(gif_path, "wb") as f:
+                    f.write(base64.b64decode(base64_data))
+                logger_sat.info(f"✅ GIF descargado: {gif_path}")
+                
+                # Convertir GIF a MP4
+                logger_sat.info("🎬 Convirtiendo a MP4...")
+                with imageio.get_reader(gif_path) as reader:
+                    with imageio.get_writer(
+                        video_path,
+                        format="FFMPEG",
+                        mode="I",
+                        fps=10,
+                        codec="libx264"
+                    ) as writer:
+                        for frame in reader:
+                            writer.append_data(frame)
+                logger_sat.info(f"✅ Video creado: {video_path}")
+                
+                # Enviar a Telegram
+                asyncio.run(send_video_async(video_path, map_data["caption"]))
+                stats.satellite_videos += 1
+                
+                # Limpiar archivos de este mapa
+                for file_path in [gif_path, video_path, error_path]:
+                    if Path(file_path).exists():
+                        Path(file_path).unlink()
+                
+            except TimeoutException:
+                logger_sat.error(f"❌ Timeout en: {map_data['caption']}")
+                if driver:
+                    selenium_helper.take_screenshot(driver, error_path)
+                stats.errors += 1
+                success = False
+                
+            except Exception as e:
+                logger_sat.error(f"❌ Error en {map_data['caption']}: {e}")
+                if driver:
+                    selenium_helper.take_screenshot(driver, error_path)
+                stats.errors += 1
+                success = False
+    
     except Exception as e:
-        print(f"--- ERROR en Tarea Cóbano: {e.__class__.__name__} ---")
+        logger_sat.error(f"❌ Error crítico en tarea satelital: {e}")
+        send_error_alert("Imágenes Satelitales", e)
+        success = False
+    
     finally:
         if driver:
-            driver.quit()
-    print("--- TAREA 2: Imagen Cóbano FINALIZADA ---")
+            selenium_helper.release_driver()
+        cleanup_temp_files("cr_*")
+    
+    logger_sat.info("FINALIZADA: Imágenes Satelitales")
+    return success
 
 
 # ==============================================================================
-# TAREA 3: CÁMARAS Y METAR (Usa Requests)
+# TAREA 2: IMAGEN CÓBANO
 # ==============================================================================
-def tarea_camaras_y_metar():
-    print("\n--- INICIANDO TAREA 3: Cámaras y METAR ---")
 
-    # --- LISTA DE CÁMARAS COMPLETA (Restaurada de tu script original) ---
-    CAMERAS = [
-        {
-            "name": "Cartago",
-            "page_url": "https://cartagoenvivo.com/",
-            "image_id": "liveImage",
-        },
-        {
-            "name": "Volcan Turrialba",
-            "page_url": "https://www.ovsicori.una.ac.cr/index.php/vulcanologia/camara-volcanes-2/camara-v-turrialba",
-            "base_url": "https://www.ovsicori.una.ac.cr",
-            "image_id": "camara",
-        },
-        {
-            "name": "Volcan Irazu",
-            "page_url": "https://www.ovsicori.una.ac.cr/index.php/vulcanologia/camara-volcanes-2/camara-2-v-turrialba",
-            "base_url": "https://www.ovsicori.una.ac.cr",
-            "image_id": "camara",
-        },
-        {
-            "name": "Poas Crater",
-            "page_url": "https://www.ovsicori.una.ac.cr/index.php/vulcanologia/camara-volcanes-2/camara-crater-v-poas",
-            "base_url": "https://www.ovsicori.una.ac.cr",
-            "image_id": "camara",
-        },
-        {
-            "name": "Poas SO del Crater",
-            "page_url": "https://www.ovsicori.una.ac.cr/index.php/vulcanologia/camara-volcanes-2/camara-v-poas-so-del-crater",
-            "base_url": "https://www.ovsicori.una.ac.cr",
-            "image_id": "camara",
-        },
-        {
-            "name": "Poas Chahuites",
-            "page_url": "https://www.ovsicori.una.ac.cr/index.php/vulcanologia/camara-volcanes-2/camara-v-poas-chahuites",
-            "base_url": "https://www.ovsicori.una.ac.cr",
-            "image_id": "camara",
-        },
-        {
-            "name": "Rincon de la Vieja Sensoria",
-            "page_url": "https://www.ovsicori.una.ac.cr/index.php/vulcanologia/camara-volcanes-2/rincon-de-la-vieja-sensoria2",
-            "base_url": "https://www.ovsicori.una.ac.cr",
-            "image_id": "camara",
-        },
-        {
-            "name": "Rincon de la Vieja Curubande",
-            "page_url": "https://www.ovsicori.una.ac.cr/index.php/vulcanologia/camara-volcanes-2/camara-v-rincon-de-la-vieja-curubande",
-            "base_url": "https://www.ovsicori.una.ac.cr",
-            "image_id": "camara",
-        },
-        {
-            "name": "Rincon de la Vieja Gavilan",
-            "page_url": "https://www.ovsicori.una.ac.cr/index.php/vulcanologia/camara-volcanes-2/rincon-de-la-vieja-gavilan",
-            "base_url": "https://www.ovsicori.una.ac.cr",
-            "image_id": "camara",
-        },
-        {
-            "name": "Reserva Karen Mogensen",
-            "page_url": "https://www.forestepersempre.org/fps/progetti/CostaRica/webcam/Karen-webcam.html",
-            "base_url": "https://www.forestepersempre.org",
-            "image_id": "webcam",
-        },
-    ]
-    AEROPUERTOS = {
-        "MROC": "Juan Santamaría",
-        "MRPV": "Tobías Bolaños (Pavas)",
-        "MRLB": "Daniel Oduber (Liberia)",
-    }
+def task_cobano_screenshot() -> bool:
+    """
+    Captura screenshot del aeropuerto de Cóbano.
+    
+    Returns:
+        True si la tarea se completó exitosamente
+    """
+    logger_cobano.info("=" * 60)
+    logger_cobano.info("INICIANDO: Imagen Cóbano")
+    logger_cobano.info("=" * 60)
+    
+    driver = None
+    success = True
+    
+    try:
+        driver = selenium_helper.get_driver()
+        
+        logger_cobano.info(f"Navegando a: {Config.COBANO_URL}")
+        driver.get(Config.COBANO_URL)
+        
+        # Cambiar al iframe
+        logger_cobano.info("Cambiando al iframe de la cámara...")
+        iframe = selenium_helper.wait_for_element(
+            driver,
+            By.XPATH,
+            "//iframe[contains(@src, 'skylinewebcams')]",
+            timeout=15
+        )
+        driver.switch_to.frame(iframe)
+        
+        # Hacer clic en Play
+        logger_cobano.info("Haciendo clic en Play...")
+        play_button = selenium_helper.wait_for_element(
+            driver,
+            By.CSS_SELECTOR,
+            "div.player-poster.clickable",
+            timeout=15,
+            condition="clickable"
+        )
+        selenium_helper.safe_click(driver, play_button)
+        
+        # Esperar a que el video cargue
+        logger_cobano.info(f"Esperando {Config.VIDEO_LOAD_WAIT}s a que cargue el video...")
+        time.sleep(Config.VIDEO_LOAD_WAIT)
+        
+        # Tomar screenshot del elemento de video
+        logger_cobano.info("Tomando screenshot...")
+        video_element = selenium_helper.wait_for_element(
+            driver,
+            By.CSS_SELECTOR,
+            "video[data-html5-video]",
+            timeout=15,
+            condition="visible"
+        )
+        
+        screenshot_bytes = video_element.screenshot_as_png
+        
+        # Enviar a Telegram
+        send_photo_sync(screenshot_bytes, caption="🛬 Aeropuerto de Cóbano")
+        stats.cobano += 1
+        
+        logger_cobano.info("✅ Screenshot enviado exitosamente")
+        
+    except Exception as e:
+        logger_cobano.error(f"❌ Error en captura Cóbano: {e}")
+        send_error_alert("Imagen Cóbano", e)
+        stats.errors += 1
+        success = False
+    
+    finally:
+        if driver:
+            # Volver al contenido principal
+            try:
+                driver.switch_to.default_content()
+            except:
+                pass
+            selenium_helper.release_driver()
+    
+    logger_cobano.info("FINALIZADA: Imagen Cóbano")
+    return success
 
-    # --- Sub-tarea: Procesar Cámaras ---
+
+# ==============================================================================
+# TAREA 3: CÁMARAS Y METAR
+# ==============================================================================
+
+def task_cameras_and_metar() -> bool:
+    """
+    Captura imágenes de cámaras y obtiene reportes METAR.
+    
+    Returns:
+        True si la tarea se completó exitosamente
+    """
+    logger_cameras.info("=" * 60)
+    logger_cameras.info("INICIANDO: Cámaras y METAR")
+    logger_cameras.info("=" * 60)
+    
+    success = True
+    cameras_success = 0
+    cameras_failed = 0
+    
+    # Sub-tarea: Procesar cámaras
+    logger_cameras.info(f"📸 Procesando {len(CAMERAS)} cámaras...")
+    
     for camera in CAMERAS:
         try:
-            print(f"Procesando cámara: {camera['name']}")
-            page_response = requests.get(camera["page_url"], timeout=15)
+            logger_cameras.info(f"Procesando: {camera['name']}")
+            
+            # Obtener página de la cámara
+            page_response = requests.get(
+                camera["page_url"],
+                timeout=Config.HTTP_TIMEOUT
+            )
             page_response.raise_for_status()
+            
+            # Parsear HTML
             soup = BeautifulSoup(page_response.content, "lxml")
             img_tag = soup.find("img", id=camera["image_id"])
+            
             if not img_tag:
-                print(f"No se encontró la imagen para '{camera['name']}'.")
+                logger_cameras.warning(
+                    f"⚠️ No se encontró imagen para {camera['name']}"
+                )
+                cameras_failed += 1
                 continue
-
+            
+            # Obtener URL completa de la imagen
             img_src = img_tag.get("src")
-            full_img_url = urljoin(camera.get("base_url", camera["page_url"]), img_src)
-            img_response = requests.get(full_img_url, timeout=15)
+            full_img_url = urljoin(
+                camera.get("base_url", camera["page_url"]),
+                img_src
+            )
+            
+            # Descargar imagen
+            img_response = requests.get(full_img_url, timeout=Config.HTTP_TIMEOUT)
             img_response.raise_for_status()
-
-            enviar_foto_telegram_requests(img_response.content, caption=camera["name"])
+            
+            # Enviar a Telegram
+            send_photo_sync(img_response.content, caption=camera["name"])
+            cameras_success += 1
+            stats.cameras += 1
+            
+            # Pequeña pausa entre cámaras
             time.sleep(2)
+            
+        except requests.exceptions.Timeout:
+            logger_cameras.warning(f"⏱️ Timeout en {camera['name']}")
+            cameras_failed += 1
+            stats.errors += 1
+            
         except Exception as e:
-            print(f"Error procesando '{camera['name']}': {e}. Omitiendo.")
+            logger_cameras.warning(f"⚠️ Error en {camera['name']}: {e}")
+            cameras_failed += 1
+            stats.errors += 1
             continue
-
-    # --- Sub-tarea: Procesar METAR ---
-    print("\nProcesando reportes METAR...")
+    
+    logger_cameras.info(
+        f"Cámaras completadas: {cameras_success} exitosas, {cameras_failed} fallidas"
+    )
+    
+    # Sub-tarea: Procesar METAR
+    logger_cameras.info("🌤️ Procesando reportes METAR...")
+    
     try:
-        icaos_string = ",".join(AEROPUERTOS.keys())
-        api_url = (
-            f"https://aviationweather.gov/api/data/metar?ids={icaos_string}&format=json"
-        )
-        response = requests.get(api_url, timeout=15)
+        icaos = ",".join(AIRPORTS.keys())
+        metar_url = f"{Config.METAR_API_URL}?ids={icaos}&format=json"
+        
+        response = requests.get(metar_url, timeout=Config.HTTP_TIMEOUT)
         response.raise_for_status()
         metar_data = response.json()
+        
         if not metar_data:
-            print("No se recibieron datos METAR de la API.")
-            return
-
-        mensaje_partes = ["<b>🛰️ Reportes METAR</b>\n"]
-        for reporte in metar_data:
-            icao = reporte.get("icaoId")
-            texto_crudo = reporte.get("rawOb")
-            nombre_aeropuerto = AEROPUERTOS.get(icao, icao)
-            mensaje_partes.append(
-                f"\n<b>📍 {nombre_aeropuerto} ({icao})</b>\n<code>{texto_crudo}</code>"
-            )
-
-        mensaje_final = "\n".join(mensaje_partes)
-
-        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-        data = {
-            "chat_id": TELEGRAM_CHAT_ID,
-            "text": mensaje_final,
-            "parse_mode": "HTML",
-        }
-        requests.post(url, data=data, timeout=20)
-        print("¡Mensaje METAR enviado con éxito!")
-
+            logger_cameras.warning("⚠️ No se recibieron datos METAR")
+        else:
+            # Formatear mensaje
+            message_parts = ["<b>🛰️ Reportes METAR</b>\n"]
+            
+            for report in metar_data:
+                icao = report.get("icaoId")
+                raw_text = report.get("rawOb")
+                airport_name = AIRPORTS.get(icao, icao)
+                
+                message_parts.append(
+                    f"\n<b>{airport_name} ({icao})</b>\n"
+                    f"<code>{raw_text}</code>"
+                )
+            
+            final_message = "\n".join(message_parts)
+            send_message_sync(final_message)
+            stats.metar += len(metar_data)
+            
+            logger_cameras.info(f"✅ {len(metar_data)} reportes METAR enviados")
+            
     except Exception as e:
-        print(f"Error al procesar METAR: {e}")
-
-    print("--- TAREA 3: Cámaras y METAR FINALIZADA ---")
+        logger_cameras.error(f"❌ Error en METAR: {e}")
+        stats.errors += 1
+        success = False
+    
+    logger_cameras.info("FINALIZADA: Cámaras y METAR")
+    return success and (cameras_failed == 0)
 
 
 # ==============================================================================
-# EJECUCIÓN PRINCIPAL
+# SCHEDULER Y CONTROL DE HORARIO
 # ==============================================================================
-if __name__ == "__main__":
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print(
-            "ERROR CRÍTICO: Las variables de entorno de Telegram no están configuradas."
+
+def is_within_operating_hours() -> bool:
+    """
+    Verifica si estamos dentro del horario de operación.
+    
+    Returns:
+        True si estamos en horario operativo
+    """
+    now = datetime.now()
+    current_hour = now.hour
+    
+    return Config.START_HOUR <= current_hour < Config.END_HOUR
+
+
+def get_next_execution_time() -> datetime:
+    """
+    Calcula el próximo tiempo de ejecución.
+    
+    Returns:
+        Datetime del próximo ciclo
+    """
+    now = datetime.now()
+    next_time = now + timedelta(minutes=Config.EXECUTION_INTERVAL_MINUTES)
+    
+    # Si el próximo ciclo está fuera de horario, programar para mañana
+    if next_time.hour >= Config.END_HOUR:
+        tomorrow = now + timedelta(days=1)
+        next_time = tomorrow.replace(
+            hour=Config.START_HOUR,
+            minute=0,
+            second=0,
+            microsecond=0
         )
-    else:
-        print("INICIANDO PROCESO SECUENCIAL DE TAREAS...")
-        try:
-            tarea_imagen_satelital()
-        except Exception as e:
-            print(f"ERROR INESPERADO EN tarea_imagen_satelital: {e}")
+    
+    return next_time
 
-        try:
-            tarea_imagen_cobano()
-        except Exception as e:
-            print(f"ERROR INESPERADO EN tarea_imagen_cobano: {e}")
 
-        try:
-            tarea_camaras_y_metar()
-        except Exception as e:
-            print(f"ERROR INESPERADO EN tarea_camaras_y_metar: {e}")
+def execute_all_tasks() -> None:
+    """Ejecuta todas las tareas en secuencia."""
+    
+    system_logger.info("🚀 INICIANDO CICLO DE EJECUCIÓN")
+    system_logger.info("=" * 80)
+    
+    start_time = time.time()
+    
+    try:
+        # Tarea 1: Imágenes Satelitales
+        success1 = task_satellite_images()
+        
+        # Tarea 2: Imagen Cóbano
+        success2 = task_cobano_screenshot()
+        
+        # Tarea 3: Cámaras y METAR
+        success3 = task_cameras_and_metar()
+        
+        # Determinar éxito general
+        if success1 and success2 and success3:
+            stats.successful_runs += 1
+            system_logger.info("✅ CICLO COMPLETADO EXITOSAMENTE")
+        else:
+            system_logger.warning("⚠️ CICLO COMPLETADO CON ERRORES")
+    
+    except Exception as e:
+        system_logger.error(f"❌ ERROR CRÍTICO EN CICLO: {e}")
+        send_error_alert("Ciclo de ejecución", e)
+        stats.errors += 1
+    
+    finally:
+        # Limpiar cualquier archivo temporal restante
+        cleanup_temp_files()
+        
+        # Cerrar Selenium si quedó abierto
+        selenium_helper.quit_driver()
+        
+        elapsed = time.time() - start_time
+        system_logger.info(f"⏱️ Tiempo de ejecución: {elapsed:.1f}s")
+        system_logger.info("=" * 80)
 
-        print("\nPROCESO SECUENCIAL COMPLETO HA FINALIZADO.")
+
+def main_loop() -> None:
+    """Loop principal del scheduler."""
+    
+    system_logger.info("🚁 VHelicopters iniciado")
+    system_logger.info(f"Horario: {Config.START_HOUR}:00 - {Config.END_HOUR}:00")
+    system_logger.info(f"Intervalo: cada {Config.EXECUTION_INTERVAL_MINUTES} minutos")
+    
+    # Enviar health check al inicio
+    send_health_check()
+    
+    # Fecha del último resumen enviado
+    last_summary_date = datetime.now().date()
+    
+    while True:
+        try:
+            now = datetime.now()
+            
+            # Verificar si es un nuevo día para resetear estadísticas
+            if now.date() != last_summary_date:
+                # Enviar resumen del día anterior
+                send_daily_summary(stats.to_dict())
+                
+                # Resetear estadísticas
+                stats.reset_daily()
+                last_summary_date = now.date()
+                
+                system_logger.info("📊 Estadísticas diarias reseteadas")
+            
+            # Verificar si estamos en horario operativo
+            if is_within_operating_hours():
+                execute_all_tasks()
+                
+                # Calcular próxima ejecución
+                next_exec = get_next_execution_time()
+                wait_seconds = (next_exec - datetime.now()).total_seconds()
+                
+                system_logger.info(
+                    f"⏰ Próxima ejecución: {next_exec.strftime('%H:%M:%S')} "
+                    f"(en {int(wait_seconds/60)} minutos)"
+                )
+                time.sleep(max(1, wait_seconds))
+            
+            else:
+                # Fuera de horario - esperar hasta mañana
+                next_start = datetime.now().replace(
+                    hour=Config.START_HOUR,
+                    minute=0,
+                    second=0,
+                    microsecond=0
+                )
+                
+                if datetime.now().hour >= Config.END_HOUR:
+                    next_start += timedelta(days=1)
+                
+                wait_seconds = (next_start - datetime.now()).total_seconds()
+                
+                system_logger.info(
+                    f"😴 Fuera de horario operativo. "
+                    f"Próximo inicio: {next_start.strftime('%Y-%m-%d %H:%M:%S')}"
+                )
+                time.sleep(max(60, wait_seconds))  # Mínimo 1 minuto
+        
+        except KeyboardInterrupt:
+            system_logger.info("⚠️ Interrupción manual detectada")
+            break
+        
+        except Exception as e:
+            system_logger.error(f"❌ Error en loop principal: {e}")
+            send_error_alert("Loop principal", e)
+            time.sleep(60)  # Esperar 1 minuto antes de reintentar
+
+
+# ==============================================================================
+# PUNTO DE ENTRADA
+# ==============================================================================
+
+if __name__ == "__main__":
+    try:
+        # Validar configuración
+        Config.validate_and_load()
+        
+        # Configurar logger con nivel de config
+        from utils.logger import setup_logger
+        setup_logger(level=Config.LOG_LEVEL)
+        
+        # Iniciar loop principal
+        main_loop()
+    
+    except KeyboardInterrupt:
+        system_logger.info("👋 VHelicopters detenido manualmente")
+        selenium_helper.quit_driver()
+        sys.exit(0)
+    
+    except Exception as e:
+        system_logger.critical(f"💥 Error fatal: {e}")
+        send_error_alert("Sistema", e)
+        selenium_helper.quit_driver()
+        sys.exit(1)

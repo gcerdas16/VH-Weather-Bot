@@ -1,8 +1,21 @@
-# requirements.txt
-python-telegram-bot[job-queue]
-python-dotenv
-selenium
-imageio[ffmpeg]
-requests
-beautifulsoup4
-lxml
+# ==============================================================
+# VHelicopters - Dependencias de Python
+# ==============================================================
+# IMPORTANTE: Versiones fijas para evitar rupturas en producción
+
+# Telegram
+python-telegram-bot[job-queue]==20.7
+python-dotenv==1.0.0
+
+# Web Scraping
+requests==2.31.0
+beautifulsoup4==4.12.2
+lxml==5.1.0
+
+# Selenium
+selenium==4.16.0
+
+# Video Processing
+imageio[ffmpeg]==2.33.1
+
+# Nota: ffmpeg se instala via sistema (ver Dockerfile)
